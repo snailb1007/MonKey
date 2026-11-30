@@ -153,6 +153,27 @@ impl MonkaDeviceSet {
     }
 }
 
+/// Derives the physical parent device key from a Windows HID path.
+///
+/// Win32 HID enumerates a composite keyboard as one top-level collection per HID interface and
+/// reports each as its own `DeviceInfo` record:
+/// `\\?\hid#vid_05ac&pid_024f&mi_04#7&1f2e3d4c&0&0000#{4d1e55b2-...}`. Stripping the `&mi_XX`
+/// interface suffix (and the `#...` instance/GUID suffix) yields the device-id prefix shared by
+/// every collection of one physical keyboard, so Interface A and all Interface B collections
+/// group into a single `MonkaDeviceSet`.
+fn windows_physical_device_key(path_str: &str) -> Option<String> {
+    let lower = path_str.to_ascii_lowercase();
+    let device_id = &lower[lower.find("vid_")?..];
+    if !device_id.contains("&pid_") {
+        return None;
+    }
+    let prefix = match device_id.find("&mi_") {
+        Some(pos) => &device_id[..pos],
+        None => device_id.split('#').next().unwrap_or(device_id),
+    };
+    Some(format!("win:{prefix}"))
+}
+
 fn physical_device_key(device: &DiscoveredDevice) -> Option<String> {
     if let Some(ref sn) = device.serial_number {
         if !sn.trim().is_empty() {
@@ -160,6 +181,9 @@ fn physical_device_key(device: &DiscoveredDevice) -> Option<String> {
         }
     }
     let path_str = device.path.to_str().unwrap_or_default();
+    if let Some(key) = windows_physical_device_key(path_str) {
+        return Some(key);
+    }
     if let Some(pos) = path_str.rfind(':') {
         if pos > 0 && path_str[pos..].starts_with(":1.") {
             return Some(format!("path_parent:{}", &path_str[..pos]));
@@ -169,6 +193,59 @@ fn physical_device_key(device: &DiscoveredDevice) -> Option<String> {
         return Some(format!("path_parent:{}", &path_str[..pos]));
     }
     None
+}
+
+/// Physical device key of an assembled set, taken from whichever interface it already holds.
+fn set_physical_key(set: &MonkaDeviceSet) -> Option<String> {
+    set.interface_a
+        .as_ref()
+        .and_then(physical_device_key)
+        .or_else(|| set.interface_b.as_ref().and_then(physical_device_key))
+}
+
+/// Copies any interface role, descriptive metadata and observed usages the target set is
+/// missing from a sibling set of the same physical device.
+fn absorb_missing_roles(target: &mut MonkaDeviceSet, donor: &MonkaDeviceSet) {
+    if target.interface_a.is_none() {
+        target.interface_a.clone_from(&donor.interface_a);
+    }
+    if target.interface_b.is_none() {
+        target.interface_b.clone_from(&donor.interface_b);
+    }
+    for usage in &donor.observed_usages {
+        if !target.observed_usages.contains(usage) {
+            target.observed_usages.push(*usage);
+        }
+    }
+    if target.manufacturer.is_none() {
+        target.manufacturer.clone_from(&donor.manufacturer);
+    }
+    if target.product.is_none() {
+        target.product.clone_from(&donor.product);
+    }
+    if target.serial_number.is_none() {
+        target.serial_number.clone_from(&donor.serial_number);
+    }
+}
+
+/// Folds collections that only duplicate a role already covered by a complete set of the same
+/// physical device. Win32 HID may enumerate Interface B twice (consumer `0x000C/0x0001` and
+/// vendor `0xFFFF`), which used to leave an Interface B-only sibling set behind (GH #19).
+fn collapse_duplicate_collections(sets: Vec<MonkaDeviceSet>) -> Vec<MonkaDeviceSet> {
+    let mut collapsed: Vec<MonkaDeviceSet> = Vec::new();
+    for set in sets {
+        let key = set_physical_key(&set);
+        let covered_by = key.as_ref().and_then(|key| {
+            collapsed.iter().position(|candidate| {
+                candidate.is_complete() && set_physical_key(candidate).as_ref() == Some(key)
+            })
+        });
+        match covered_by {
+            Some(idx) => absorb_missing_roles(&mut collapsed[idx], &set),
+            None => collapsed.push(set),
+        }
+    }
+    collapsed
 }
 
 /// Parses numeric registry entry ID from macOS `DevSrvsID:<u64>` path.
@@ -200,14 +277,10 @@ fn matches_set(dev: &DiscoveredDevice, set: &MonkaDeviceSet, is_ambiguous: bool)
         return false;
     }
 
-    // 1. Check physical device key (e.g. non-empty serial number or parent USB path)
+    // 1. Check physical device key (e.g. non-empty serial number, Windows parent device id,
+    //    or parent USB path)
     if let Some(dev_key) = physical_device_key(dev) {
-        let set_key = set
-            .interface_a
-            .as_ref()
-            .and_then(physical_device_key)
-            .or_else(|| set.interface_b.as_ref().and_then(physical_device_key));
-        return set_key.as_ref() == Some(&dev_key);
+        return set_physical_key(set).as_ref() == Some(&dev_key);
     }
 
     // 2. Check macOS DevSrvsID proximity (IOKit registry entry IDs for composite interfaces on same device are within delta <= 32)
@@ -332,7 +405,31 @@ pub fn group_monka_devices(devices: &[DiscoveredDevice]) -> Vec<MonkaDeviceSet> 
         }
     }
 
-    sets
+    collapse_duplicate_collections(sets)
+}
+
+/// Selects the device set diagnostics should report on, preferring a complete (A+B) set.
+///
+/// A single `max_by_key` pick can settle on an Interface A-only set while a sibling set of the
+/// same physical keyboard holds Interface B, which produced the false
+/// "Interface B not found in active device set" warning on Windows (GH #19). Any role missing
+/// from the selected set is filled from a sibling set that shares the same physical device key.
+pub fn select_diagnostic_set(sets: &[MonkaDeviceSet]) -> Option<MonkaDeviceSet> {
+    let mut selected = sets
+        .iter()
+        .max_by_key(|s| u8::from(s.interface_a.is_some()) + u8::from(s.interface_b.is_some()))?
+        .clone();
+
+    let Some(key) = set_physical_key(&selected) else {
+        return Some(selected);
+    };
+    for sibling in sets {
+        if !selected.is_complete() && set_physical_key(sibling).as_ref() == Some(&key) {
+            absorb_missing_roles(&mut selected, sibling);
+        }
+    }
+
+    Some(selected)
 }
 
 /// Initializes `hidapi::HidApi` context configured with non-exclusive macOS device access
@@ -677,16 +774,7 @@ impl MonkaDevice {
         };
 
         let sets = find_monka_device_sets(&api);
-        let device_set = sets.into_iter().max_by_key(|s| {
-            let mut score = 0;
-            if s.interface_a.is_some() {
-                score += 1;
-            }
-            if s.interface_b.is_some() {
-                score += 1;
-            }
-            score
-        });
+        let device_set = select_diagnostic_set(&sets);
 
         let (interface_a_status, interface_b_status) = if let Some(ref set) = device_set {
             let status_a = match set.interface_a {
