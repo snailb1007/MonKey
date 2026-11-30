@@ -1,6 +1,6 @@
 use monkey_core::device::{
-    classify_interface, group_monka_devices, DiscoveredDevice, InterfaceRole, MONKA_PID, MONKA_VID,
-    PRODUCT_IDENTIFIER,
+    classify_interface, group_monka_devices, DiscoveredDevice, InterfaceRole, MonkaDeviceSet,
+    MONKA_PID, MONKA_VID, PRODUCT_IDENTIFIER,
 };
 use std::ffi::CString;
 
@@ -277,6 +277,274 @@ fn test_group_devices_ambiguous_devices_without_keys_do_not_cross_pair() {
             );
         }
     }
+}
+
+// --- GH #19: Win32 HID reports one top-level collection per HID interface. Paths look like
+// `\\?\hid#vid_05ac&pid_024f&mi_04#7&1f2e3d4c&0&0000#{4d1e55b2-...}` and carry no serial.
+const WIN_GUID: &str = "{4d1e55b2-f16f-11cf-88cb-001111000030}";
+
+fn win_path(mi: u8, instance: &str) -> String {
+    format!(r"\\?\hid#vid_05ac&pid_024f&mi_{mi:02}#{instance}{WIN_GUID}")
+}
+
+#[test]
+fn test_group_devices_windows_multi_collection_groups_into_one_complete_set() {
+    // Win32 HID enumerates the composite keyboard as separate top-level collections and
+    // Interface B may arrive as BOTH a consumer (0x000C/0x0001) and a vendor (0xFFFF/0x0001)
+    // collection, while Interface A arrives last. Without a Windows physical-device key the
+    // two unkeyed B records make grouping "ambiguous" and Interface B is orphaned (GH #19).
+    let keyboard = make_test_device(0x0001, 0x0006, 0, &win_path(0, "7&1f2e3d4c&0&0000"), None);
+    let consumer_b = make_test_device(0x000C, 0x0001, 1, &win_path(1, "7&1f2e3d4c&0&0000"), None);
+    let mouse = make_test_device(0x0001, 0x0002, 2, &win_path(2, "7&1f2e3d4c&0&0000"), None);
+    let vendor_b = make_test_device(0xFFFF, 0x0001, 3, &win_path(3, "7&1f2e3d4c&0&0000"), None);
+    let bulk_a = make_test_device(0xFF68, 0x0061, 4, &win_path(4, "7&1f2e3d4c&0&0000"), None);
+
+    let sets = group_monka_devices(&[keyboard, consumer_b, mouse, vendor_b, bulk_a]);
+
+    assert_eq!(
+        sets.len(),
+        1,
+        "All mi_XX collections of one physical keyboard must group into exactly one set"
+    );
+    let set = &sets[0];
+    assert!(
+        set.is_complete(),
+        "Windows set must hold Interface A and Interface B (GH #19)"
+    );
+    assert_eq!(
+        set.interface_a
+            .as_ref()
+            .expect("Interface A present")
+            .usage_page,
+        0xFF68
+    );
+    let if_b = set.interface_b.as_ref().expect("Interface B present");
+    assert!(
+        if_b.usage_page == 0x000C || if_b.usage_page == 0xFFFF,
+        "Interface B must be a consumer or vendor collection, saw 0x{:04X}",
+        if_b.usage_page
+    );
+    assert!(set.observed_usages.contains(&(0xFF68, 0x0061)));
+    assert!(set.observed_usages.contains(&(0x000C, 0x0001)));
+    assert!(
+        set.observed_usages.contains(&(0xFFFF, 0x0001)),
+        "Alternate Interface B collection must be retained in observed usages"
+    );
+}
+
+#[test]
+fn test_group_devices_windows_serialless_keyboards_keep_interface_b_grouped() {
+    // Two physical keyboards of the same model, no serials, interleaved enumeration order.
+    // Grouping must never leave a physical keyboard with Interface A but a sibling collection
+    // carrying Interface B, and must never fold one keyboard's collections into the other's.
+    let kb1_a = make_test_device(0xFF68, 0x0061, 4, &win_path(4, "7&aaaa1111&0&0000"), None);
+    let kb2_a = make_test_device(0xFF68, 0x0061, 4, &win_path(4, "7&bbbb2222&0&0000"), None);
+    let kb1_b = make_test_device(0x000C, 0x0001, 1, &win_path(1, "7&aaaa1111&0&0000"), None);
+    let kb2_b = make_test_device(0x000C, 0x0001, 1, &win_path(1, "7&bbbb2222&0&0000"), None);
+
+    let sets = group_monka_devices(&[kb1_a, kb2_a, kb2_b, kb1_b]);
+
+    assert_eq!(
+        sets.len(),
+        2,
+        "Two serialless physical keyboards must stay two sets — a complete set is never folded \
+         into a same-key sibling (GH #19 follow-up)"
+    );
+    for set in &sets {
+        assert!(
+            set.is_complete(),
+            "No Windows set may hold Interface A without Interface B (GH #19)"
+        );
+    }
+}
+
+#[test]
+fn test_group_devices_windows_distinct_serials_stay_isolated() {
+    // Win32 paths plus distinct serials: the serial keeps precedence as physical-device key, so
+    // each keyboard's A/B collections pair with their own device and both sets are retained.
+    let kb1_a = make_test_device(
+        0xFF68,
+        0x0061,
+        4,
+        &win_path(4, "7&aaaa1111&0&0000"),
+        Some("SN-AAAA"),
+    );
+    let kb2_a = make_test_device(
+        0xFF68,
+        0x0061,
+        4,
+        &win_path(4, "7&bbbb2222&0&0000"),
+        Some("SN-BBBB"),
+    );
+    let kb1_b = make_test_device(
+        0x000C,
+        0x0001,
+        1,
+        &win_path(1, "7&aaaa1111&0&0000"),
+        Some("SN-AAAA"),
+    );
+    let kb2_b = make_test_device(
+        0x000C,
+        0x0001,
+        1,
+        &win_path(1, "7&bbbb2222&0&0000"),
+        Some("SN-BBBB"),
+    );
+
+    let sets = group_monka_devices(&[kb1_a, kb2_a, kb2_b, kb1_b]);
+
+    assert_eq!(
+        sets.len(),
+        2,
+        "Distinct-serial keyboards must stay isolated"
+    );
+    assert!(sets.iter().all(MonkaDeviceSet::is_complete));
+    let paired: Vec<(Option<String>, Option<String>)> = sets
+        .iter()
+        .map(|s| {
+            (
+                s.interface_a.as_ref().and_then(|d| d.serial_number.clone()),
+                s.interface_b.as_ref().and_then(|d| d.serial_number.clone()),
+            )
+        })
+        .collect();
+    assert!(
+        paired
+            .iter()
+            .all(|(a, b)| a.is_some() && a.as_ref() == b.as_ref()),
+        "Each set must pair Interface A and B of the same keyboard, saw {paired:?}"
+    );
+}
+
+#[test]
+fn test_group_devices_two_keyboards_same_serial_stay_isolated() {
+    // macOS/Linux regression guard: when two physical keyboards report the SAME non-empty serial,
+    // grouping produced two complete sets. Folding duplicate collections must never absorb a
+    // COMPLETE sibling, otherwise the second keyboard silently disappears from discovery.
+    let kb1_a = make_test_device(0xFF68, 0x0061, 0, "DevSrvsID:2000", Some("SN-SHARED"));
+    let kb2_a = make_test_device(0xFF68, 0x0061, 0, "DevSrvsID:3000", Some("SN-SHARED"));
+    let kb1_b = make_test_device(0x000C, 0x0001, 1, "DevSrvsID:2007", Some("SN-SHARED"));
+    let kb2_b = make_test_device(0x000C, 0x0001, 1, "DevSrvsID:3007", Some("SN-SHARED"));
+
+    let sets = group_monka_devices(&[kb1_a, kb1_b, kb2_a, kb2_b]);
+
+    assert_eq!(
+        sets.len(),
+        2,
+        "Two physical keyboards sharing a serial must stay two sets"
+    );
+    assert!(sets.iter().all(MonkaDeviceSet::is_complete));
+    let paired: Vec<(Option<String>, Option<String>)> = sets
+        .iter()
+        .map(|s| {
+            (
+                s.interface_a
+                    .as_ref()
+                    .map(|d| d.path.to_string_lossy().into_owned()),
+                s.interface_b
+                    .as_ref()
+                    .map(|d| d.path.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    assert!(
+        paired.iter().all(|(a, b)| matches!(
+            (a.as_deref(), b.as_deref()),
+            (Some("DevSrvsID:2000"), Some("DevSrvsID:2007"))
+                | (Some("DevSrvsID:3000"), Some("DevSrvsID:3007"))
+        )),
+        "Sets must keep their own interface pairing, saw {paired:?}"
+    );
+}
+
+#[test]
+fn test_diagnose_selection_merges_interface_b_from_sibling_set() {
+    use monkey_core::device::select_diagnostic_set;
+
+    // Defensive: even if grouping yields sibling sets for one physical device, diagnostics
+    // must not report Interface B missing while a sibling set holds a B record.
+    let mut a_only = MonkaDeviceSet::new(MONKA_VID, MONKA_PID);
+    a_only.interface_a = Some(make_test_device(
+        0xFF68,
+        0x0061,
+        4,
+        &win_path(4, "7&1f2e3d4c&0&0000"),
+        None,
+    ));
+
+    let mut b_only = MonkaDeviceSet::new(MONKA_VID, MONKA_PID);
+    b_only.interface_b = Some(make_test_device(
+        0x000C,
+        0x0001,
+        1,
+        &win_path(1, "7&1f2e3d4c&0&0000"),
+        None,
+    ));
+
+    let selected = select_diagnostic_set(&[a_only, b_only]).expect("a set is selected");
+    assert!(selected.has_interface_a(), "Interface A must be reported");
+    assert!(
+        selected.has_interface_b(),
+        "Interface B must not be reported missing while a same-device sibling holds it"
+    );
+    assert!(selected.is_complete());
+}
+
+#[test]
+fn test_diagnose_selection_prefers_complete_set() {
+    use monkey_core::device::select_diagnostic_set;
+
+    let mut complete = MonkaDeviceSet::new(MONKA_VID, MONKA_PID);
+    complete.interface_a = Some(make_test_device(
+        0xFF68,
+        0x0061,
+        4,
+        &win_path(4, "7&aaaa1111&0&0000"),
+        None,
+    ));
+    complete.interface_b = Some(make_test_device(
+        0x000C,
+        0x0001,
+        1,
+        &win_path(1, "7&aaaa1111&0&0000"),
+        None,
+    ));
+
+    let mut a_only = MonkaDeviceSet::new(MONKA_VID, MONKA_PID);
+    a_only.interface_a = Some(make_test_device(
+        0xFF68,
+        0x0061,
+        4,
+        &win_path(4, "7&bbbb2222&0&0000"),
+        None,
+    ));
+
+    let selected = select_diagnostic_set(&[a_only, complete]).expect("a set is selected");
+    assert!(selected.is_complete(), "Complete set must win selection");
+    assert_eq!(
+        selected.interface_b.as_ref().unwrap().path,
+        CString::new(win_path(1, "7&aaaa1111&0&0000")).unwrap(),
+        "Selection must not cross-pair a different physical keyboard"
+    );
+}
+
+#[test]
+fn test_diagnose_selection_does_not_cross_pair_unkeyed_sets() {
+    use monkey_core::device::select_diagnostic_set;
+
+    // macOS/Linux-style unkeyed records for two different keyboards (distinct DevSrvsID away
+    // from each other) must never be merged into a synthetic complete set.
+    let mut a_only = MonkaDeviceSet::new(MONKA_VID, MONKA_PID);
+    a_only.interface_a = Some(make_test_device(0xFF68, 0x0061, 0, "DevSrvsID:1000", None));
+
+    let mut b_only = MonkaDeviceSet::new(MONKA_VID, MONKA_PID);
+    b_only.interface_b = Some(make_test_device(0x000C, 0x0001, 1, "DevSrvsID:9000", None));
+
+    let selected = select_diagnostic_set(&[a_only, b_only]).expect("a set is selected");
+    assert!(
+        !selected.is_complete(),
+        "Unkeyed sets without a shared physical key must not be merged"
+    );
 }
 
 #[test]
