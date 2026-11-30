@@ -336,7 +336,7 @@ fn test_group_devices_windows_multi_collection_groups_into_one_complete_set() {
 fn test_group_devices_windows_serialless_keyboards_keep_interface_b_grouped() {
     // Two physical keyboards of the same model, no serials, interleaved enumeration order.
     // Grouping must never leave a physical keyboard with Interface A but a sibling collection
-    // carrying Interface B.
+    // carrying Interface B, and must never fold one keyboard's collections into the other's.
     let kb1_a = make_test_device(0xFF68, 0x0061, 4, &win_path(4, "7&aaaa1111&0&0000"), None);
     let kb2_a = make_test_device(0xFF68, 0x0061, 4, &win_path(4, "7&bbbb2222&0&0000"), None);
     let kb1_b = make_test_device(0x000C, 0x0001, 1, &win_path(1, "7&aaaa1111&0&0000"), None);
@@ -344,12 +344,117 @@ fn test_group_devices_windows_serialless_keyboards_keep_interface_b_grouped() {
 
     let sets = group_monka_devices(&[kb1_a, kb2_a, kb2_b, kb1_b]);
 
+    assert_eq!(
+        sets.len(),
+        2,
+        "Two serialless physical keyboards must stay two sets — a complete set is never folded \
+         into a same-key sibling (GH #19 follow-up)"
+    );
     for set in &sets {
         assert!(
-            set.has_interface_b(),
+            set.is_complete(),
             "No Windows set may hold Interface A without Interface B (GH #19)"
         );
     }
+}
+
+#[test]
+fn test_group_devices_windows_distinct_serials_stay_isolated() {
+    // Win32 paths plus distinct serials: the serial keeps precedence as physical-device key, so
+    // each keyboard's A/B collections pair with their own device and both sets are retained.
+    let kb1_a = make_test_device(
+        0xFF68,
+        0x0061,
+        4,
+        &win_path(4, "7&aaaa1111&0&0000"),
+        Some("SN-AAAA"),
+    );
+    let kb2_a = make_test_device(
+        0xFF68,
+        0x0061,
+        4,
+        &win_path(4, "7&bbbb2222&0&0000"),
+        Some("SN-BBBB"),
+    );
+    let kb1_b = make_test_device(
+        0x000C,
+        0x0001,
+        1,
+        &win_path(1, "7&aaaa1111&0&0000"),
+        Some("SN-AAAA"),
+    );
+    let kb2_b = make_test_device(
+        0x000C,
+        0x0001,
+        1,
+        &win_path(1, "7&bbbb2222&0&0000"),
+        Some("SN-BBBB"),
+    );
+
+    let sets = group_monka_devices(&[kb1_a, kb2_a, kb2_b, kb1_b]);
+
+    assert_eq!(
+        sets.len(),
+        2,
+        "Distinct-serial keyboards must stay isolated"
+    );
+    assert!(sets.iter().all(MonkaDeviceSet::is_complete));
+    let paired: Vec<(Option<String>, Option<String>)> = sets
+        .iter()
+        .map(|s| {
+            (
+                s.interface_a.as_ref().and_then(|d| d.serial_number.clone()),
+                s.interface_b.as_ref().and_then(|d| d.serial_number.clone()),
+            )
+        })
+        .collect();
+    assert!(
+        paired
+            .iter()
+            .all(|(a, b)| a.is_some() && a.as_ref() == b.as_ref()),
+        "Each set must pair Interface A and B of the same keyboard, saw {paired:?}"
+    );
+}
+
+#[test]
+fn test_group_devices_two_keyboards_same_serial_stay_isolated() {
+    // macOS/Linux regression guard: when two physical keyboards report the SAME non-empty serial,
+    // grouping produced two complete sets. Folding duplicate collections must never absorb a
+    // COMPLETE sibling, otherwise the second keyboard silently disappears from discovery.
+    let kb1_a = make_test_device(0xFF68, 0x0061, 0, "DevSrvsID:2000", Some("SN-SHARED"));
+    let kb2_a = make_test_device(0xFF68, 0x0061, 0, "DevSrvsID:3000", Some("SN-SHARED"));
+    let kb1_b = make_test_device(0x000C, 0x0001, 1, "DevSrvsID:2007", Some("SN-SHARED"));
+    let kb2_b = make_test_device(0x000C, 0x0001, 1, "DevSrvsID:3007", Some("SN-SHARED"));
+
+    let sets = group_monka_devices(&[kb1_a, kb1_b, kb2_a, kb2_b]);
+
+    assert_eq!(
+        sets.len(),
+        2,
+        "Two physical keyboards sharing a serial must stay two sets"
+    );
+    assert!(sets.iter().all(MonkaDeviceSet::is_complete));
+    let paired: Vec<(Option<String>, Option<String>)> = sets
+        .iter()
+        .map(|s| {
+            (
+                s.interface_a
+                    .as_ref()
+                    .map(|d| d.path.to_string_lossy().into_owned()),
+                s.interface_b
+                    .as_ref()
+                    .map(|d| d.path.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    assert!(
+        paired.iter().all(|(a, b)| matches!(
+            (a.as_deref(), b.as_deref()),
+            (Some("DevSrvsID:2000"), Some("DevSrvsID:2007"))
+                | (Some("DevSrvsID:3000"), Some("DevSrvsID:3007"))
+        )),
+        "Sets must keep their own interface pairing, saw {paired:?}"
+    );
 }
 
 #[test]

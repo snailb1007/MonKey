@@ -228,20 +228,36 @@ fn absorb_missing_roles(target: &mut MonkaDeviceSet, donor: &MonkaDeviceSet) {
     }
 }
 
-/// Folds collections that only duplicate a role already covered by a complete set of the same
-/// physical device. Win32 HID may enumerate Interface B twice (consumer `0x000C/0x0001` and
-/// vendor `0xFFFF`), which used to leave an Interface B-only sibling set behind (GH #19).
+/// Folds incomplete collections into a complete set of the same physical device.
+///
+/// Win32 HID may enumerate Interface B twice (consumer `0x000C/0x0001` and vendor `0xFFFF`),
+/// which used to leave an Interface B-only sibling set behind (GH #19). Only a set that is
+/// missing a role may be folded: two complete sets are two physical keyboards (they can share a
+/// serial number, or the VID/PID-prefix key on serialless Windows), and absorbing one would make
+/// the second keyboard silently disappear from discovery.
 fn collapse_duplicate_collections(sets: Vec<MonkaDeviceSet>) -> Vec<MonkaDeviceSet> {
     let mut collapsed: Vec<MonkaDeviceSet> = Vec::new();
     for set in sets {
         let key = set_physical_key(&set);
         let covered_by = key.as_ref().and_then(|key| {
             collapsed.iter().position(|candidate| {
-                candidate.is_complete() && set_physical_key(candidate).as_ref() == Some(key)
+                set_physical_key(candidate).as_ref() == Some(key)
+                    // Fold an incomplete collection into a complete sibling, never the reverse.
+                    && candidate.is_complete() != set.is_complete()
             })
         });
         match covered_by {
-            Some(idx) => absorb_missing_roles(&mut collapsed[idx], &set),
+            Some(idx) => {
+                if collapsed[idx].is_complete() {
+                    absorb_missing_roles(&mut collapsed[idx], &set);
+                } else {
+                    // The complete collection arrived after its incomplete sibling: keep the
+                    // complete one in that slot and fold the sibling's metadata into it.
+                    let mut complete = set;
+                    absorb_missing_roles(&mut complete, &collapsed[idx]);
+                    collapsed[idx] = complete;
+                }
+            }
             None => collapsed.push(set),
         }
     }
